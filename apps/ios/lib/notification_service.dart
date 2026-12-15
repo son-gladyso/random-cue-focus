@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_timezone/flutter_timezone.dart';
 import 'package:timezone/data/latest.dart' as tz_data;
@@ -73,14 +74,41 @@ int stableNotificationId(String sessionId, int offset) {
 }
 
 class NotificationService {
-  NotificationService()
-    : _plugin = FlutterLocalNotificationsPlugin(),
-      _scheduledIds = <int>[];
+  static const _pendingNotifications = MethodChannel(
+    'random_cue_focus/pending_notifications',
+  );
+  static const _notificationDetails = NotificationDetails(
+    iOS: DarwinNotificationDetails(
+      presentAlert: true,
+      presentSound: false,
+      threadIdentifier: 'random-cue-focus',
+    ),
+  );
 
-  final FlutterLocalNotificationsPlugin _plugin;
-  final List<int> _scheduledIds;
   final _answers = StreamController<GoalCheckAnswer>.broadcast();
+  final _plugin = FlutterLocalNotificationsPlugin();
+  final _checkIds = <(String, int), int>{};
+
+  // Clearing one answer must not supersede the rest of an in-flight plan.
+  Future<void> clearGoalCheck({
+    required String sessionId,
+    required int offsetSeconds,
+  }) {
+    final result = _queue.then((_) async {
+      final key = (sessionId, offsetSeconds);
+      final id = _checkIds[key];
+      if (id == null) return;
+      await _plugin.cancel(id: id);
+      _checkIds.remove(key);
+    });
+    _queue = result.then<void>((_) {}, onError: (Object _, StackTrace _) {});
+    return result;
+  }
+
   var _initialized = false;
+  Future<void> _queue = Future<void>.value();
+  Object? _latestCommand;
+  int _nextNotificationId = 0x40000000;
 
   /// Answers chosen from goal-check notification buttons.
   Stream<GoalCheckAnswer> get goalCheckAnswers => _answers.stream;
@@ -96,14 +124,14 @@ class NotificationService {
     if (answer != null) _answers.add(answer);
   }
 
-  Future<void> initialize() async {
+  Future<void> _initialize() async {
     if (_initialized) return;
     tz_data.initializeTimeZones();
     try {
       final localTimezone = await FlutterTimezone.getLocalTimezone();
       tz.setLocalLocation(tz.getLocation(localTimezone.identifier));
     } catch (_) {
-      tz.setLocalLocation(tz.getLocation('UTC'));
+      tz.setLocalLocation(tz.UTC);
     }
     final darwin = DarwinInitializationSettings(
       requestAlertPermission: false,
@@ -119,110 +147,146 @@ class NotificationService {
     _initialized = true;
   }
 
-  Future<void> requestPermissionsIfNeeded() async {
-    await initialize();
-    await _plugin
-        .resolvePlatformSpecificImplementation<
-          IOSFlutterLocalNotificationsPlugin
-        >()
-        ?.requestPermissions(alert: true, badge: false, sound: false);
-  }
-
-  Future<void> cancelScheduled() async {
-    await initialize();
-    for (final id in _scheduledIds) {
-      await _plugin.cancel(id: id);
-    }
-    _scheduledIds.clear();
-  }
+  Future<void> cancelScheduled() => _enqueue((_) async {
+    await _clearPendingFocus();
+  });
 
   Future<void> scheduleFocusFallback({
     required String sessionId,
     required FocusSettings settings,
     required List<PromptCue> cues,
     required int elapsedSeconds,
-  }) async {
-    if (!settings.lockScreenNotifications) return;
-    await requestPermissionsIfNeeded();
-    await cancelScheduled();
-
-    final now = DateTime.now();
-    for (final check in plannedGoalCheckNotifications(
+  }) {
+    final requestedAt = DateTime.now();
+    final checks = plannedGoalCheckNotifications(
       sessionId: sessionId,
       cues: cues,
       elapsedSeconds: elapsedSeconds,
-    )) {
-      _scheduledIds.add(check.id);
-      await _plugin.zonedSchedule(
-        id: check.id,
-        title: '目标检查',
-        body: settings.sessionGoal.isEmpty
-            ? '还在做刚才决定的事吗？可忽略；未响应不会被视为失败。'
-            : '当前目标：${settings.sessionGoal}',
-        scheduledDate: tz.TZDateTime.from(
-          now.add(Duration(seconds: check.secondsFromNow)),
-          tz.local,
-        ),
-        notificationDetails: const NotificationDetails(
-          android: AndroidNotificationDetails(
-            'focus_timers',
-            'Focus timers',
-            channelDescription: 'Random cue focus timer reminders',
-            importance: Importance.defaultImportance,
-            priority: Priority.defaultPriority,
-          ),
-          iOS: DarwinNotificationDetails(
-            presentAlert: true,
-            presentSound: false,
-            threadIdentifier: 'random-cue-focus',
-            categoryIdentifier: goalCheckNotificationCategory,
-          ),
-        ),
-        payload: check.promptId,
-        androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
-      );
-    }
+    );
+    return _enqueue((command) async {
+      final occupiedIds = await _clearPendingFocus();
+      if (!settings.lockScreenNotifications || command != _latestCommand) {
+        return;
+      }
 
-    final remainingFocus = settings.focusDurationSeconds - elapsedSeconds;
-    if (remainingFocus > 0) {
-      final endId = stableNotificationId(sessionId, 999999);
-      _scheduledIds.add(endId);
-      await _plugin.zonedSchedule(
-        id: endId,
-        title: '专注结束',
-        body: '这一轮计时已结束。你可以休息，或先记录下一步。',
-        scheduledDate: tz.TZDateTime.from(
-          now.add(Duration(seconds: remainingFocus)),
-          tz.local,
-        ),
-        notificationDetails: const NotificationDetails(
-          android: AndroidNotificationDetails(
-            'focus_timers',
-            'Focus timers',
-            channelDescription: 'Random cue focus timer reminders',
-            importance: Importance.defaultImportance,
-            priority: Priority.defaultPriority,
-          ),
-          iOS: DarwinNotificationDetails(
-            presentAlert: true,
-            presentSound: false,
-            threadIdentifier: 'random-cue-focus',
-          ),
-        ),
-        androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
-      );
-    }
+      await _initialize();
+      if (command != _latestCommand) return;
+      final granted = await _plugin
+          .resolvePlatformSpecificImplementation<
+            IOSFlutterLocalNotificationsPlugin
+          >()
+          ?.requestPermissions(alert: true, badge: false, sound: false);
+      if (granted != true || command != _latestCommand) return;
+
+      Future<void> schedule(
+        int offset,
+        String title,
+        String body, {
+        String? promptId,
+      }) async {
+        final deadline = requestedAt.add(
+          Duration(seconds: offset - elapsedSeconds),
+        );
+        if (command != _latestCommand || !deadline.isAfter(DateTime.now())) {
+          return;
+        }
+        final id = _allocateId(occupiedIds);
+        if (promptId != null) _checkIds[(sessionId, offset)] = id;
+        await _plugin.zonedSchedule(
+          id: id,
+          title: title,
+          body: body,
+          scheduledDate: tz.TZDateTime.from(deadline, tz.local),
+          notificationDetails: promptId == null
+              ? _notificationDetails
+              : const NotificationDetails(
+                  iOS: DarwinNotificationDetails(
+                    presentAlert: true,
+                    presentSound: false,
+                    threadIdentifier: 'random-cue-focus',
+                    categoryIdentifier: goalCheckNotificationCategory,
+                  ),
+                ),
+          androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
+          payload: promptId ?? 'random-cue-focus:v1:$sessionId',
+        );
+      }
+
+      try {
+        for (final check in checks) {
+          if (command != _latestCommand) return;
+          await schedule(
+            elapsedSeconds + check.secondsFromNow,
+            '目标检查',
+            settings.sessionGoal.isEmpty
+                ? '还在做刚才决定的事吗？可忽略；未响应不会被视为失败。'
+                : '当前目标：${settings.sessionGoal}',
+            promptId: check.promptId,
+          );
+        }
+        await schedule(
+          settings.focusDurationSeconds,
+          '专注结束',
+          '这一轮计时已结束。你可以休息，或先记录下一步。',
+        );
+      } catch (_) {
+        // A failed add may already have reached iOS. Reconcile by ownership.
+        try {
+          await _clearPendingFocus();
+        } catch (error) {
+          debugPrint('Notification rollback failed: $error');
+        }
+        rethrow;
+      }
+    });
   }
 
-  /// Removes a goal-check notification once its check has been answered in
-  /// the app, so its now-stale buttons cannot be pressed later.
-  Future<void> clearGoalCheck({
-    required String sessionId,
-    required int offsetSeconds,
-  }) async {
-    final id = stableNotificationId(sessionId, offsetSeconds);
-    if (!_scheduledIds.remove(id)) return;
-    await initialize();
-    await _plugin.cancel(id: id);
+  Future<void> _enqueue(Future<void> Function(Object) operation) {
+    final command = Object();
+    _latestCommand = command;
+    final result = _queue.then((_) => operation(command));
+    // Report the original failure to the caller and keep accepting commands.
+    _queue = result.then<void>((_) {}, onError: (Object _, StackTrace _) {});
+    return result;
+  }
+
+  Future<Set<String>> _clearPendingFocus() async {
+    var pending = await _readPending();
+    for (
+      var attempt = 0;
+      pending.containsValue(true) && attempt < 3;
+      attempt++
+    ) {
+      if (attempt > 0) {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+      await _pendingNotifications.invokeMethod<void>('removePendingFocus');
+      pending = await _readPending();
+    }
+    if (pending.containsValue(true)) {
+      throw StateError('Focus reminders are still pending after cancellation.');
+    }
+    _checkIds.clear();
+    return pending.keys.toSet();
+  }
+
+  Future<Map<String, bool>> _readPending() async {
+    final pending = await _pendingNotifications.invokeMapMethod<String, bool>(
+      'pending',
+    );
+    if (pending == null) {
+      throw StateError('iOS did not return the pending notification queue.');
+    }
+    return pending;
+  }
+
+  int _allocateId(Set<String> occupiedIds) {
+    // Avoid IDs currently used by any other pending notification and avoid
+    // reusing IDs from an earlier plan in the same process.
+    while (true) {
+      final id = _nextNotificationId;
+      _nextNotificationId = id == 0x7fffffff ? 0x40000000 : id + 1;
+      if (occupiedIds.add(id.toString())) return id;
+    }
   }
 }
