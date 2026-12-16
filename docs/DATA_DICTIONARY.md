@@ -51,7 +51,7 @@ Schema `v6` is local-first. It retains v5 enrollment and assignment fields and a
 
 - `meaningfulProgress`: `yes`, `no`, or `unsure`; the denominator includes only sessions with an explicit selection.
 - `interruptionBurden`: ordinal `0–4`; the current UI offers low-burden anchor choices `0`, `2`, and `4`.
-- `answeredAt`: local audit timestamp. It is omitted from the privacy-preserving session row except inside the current local payload.
+- `answeredAt`: local audit timestamp. The research export includes only the progress response and burden rating. Local history retains the timestamp. Relative day offsets count calendar dates across daylight saving changes.
 
 ## Metric contracts
 

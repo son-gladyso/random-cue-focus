@@ -72,6 +72,18 @@ void main() {
       );
     });
 
+    test('rejects whitespace and multiple argument separators', () {
+      for (final value in ['   ', 's:1|s:2']) {
+        expect(
+          parseGoalCheckAnswer(
+            actionId: goalCheckOnTaskActionId,
+            payload: value,
+          ),
+          isNull,
+        );
+      }
+    });
+
     test('prompt IDs match the engines\' correlation format', () {
       expect(goalCheckPromptId('abc', 2), 'abc:2');
     });
@@ -82,6 +94,36 @@ void main() {
       promptId: 's:0',
       response: PromptResponseType.onTask,
     );
+
+    test('ignores premature and non-answer events', () {
+      final events = [
+        at(300, PromptResponseType.shown),
+        at(320, PromptResponseType.ended),
+      ];
+      for (final elapsed in [299, 310]) {
+        expect(
+          lateNotificationAnswerEvent(
+            events: events,
+            answer: onTask,
+            elapsedSeconds: elapsed,
+            at: start,
+          ),
+          isNull,
+        );
+      }
+      expect(
+        lateNotificationAnswerEvent(
+          events: events,
+          answer: const GoalCheckAnswer(
+            promptId: 's:0',
+            response: PromptResponseType.shown,
+          ),
+          elapsedSeconds: 350,
+          at: start,
+        ),
+        isNull,
+      );
+    });
 
     test('answers a missed check, timing from when it came due', () {
       final event = lateNotificationAnswerEvent(

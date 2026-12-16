@@ -28,6 +28,11 @@ void main() {
       recallPrompt: 'secret study prompt',
       recallResponse: 'secret answer',
       reflection: 'secret reflection',
+      outcomeReport: SessionOutcomeReport(
+        meaningfulProgress: MeaningfulProgressResponse.unsure,
+        interruptionBurden: 2,
+        answeredAt: started.add(const Duration(minutes: 31)),
+      ),
       measurementContext: MeasurementContext(
         platform: AppPlatform.windows,
         studyAssignment: StudySessionAssignment(
@@ -56,11 +61,40 @@ void main() {
     expect(exportedSession['dayOffset'], 0);
     expect(exportedSession['localStartMinuteOfDay'], 9 * 60 + 37);
     expect(exportedSession['goalPresent'], isTrue);
+    expect(exportedSession['outcome'], {
+      'meaningfulProgress': 'unsure',
+      'interruptionBurden': 2,
+    });
+    expect(encoded, isNot(contains('answeredAt')));
+    expect(session.outcomeReport!.toJson()['answeredAt'], isNotNull);
     final exportedAssignment =
         exportedSession['measurementContext']['studyAssignment'];
     expect(exportedAssignment['condition'], 'noChecks');
     expect(exportedAssignment['assignmentLeadMilliseconds'], 250);
     expect(exportedAssignment, isNot(contains('assignedAt')));
+  });
+
+  test('relative days use calendar dates and missing outcomes stay null', () {
+    FocusSession session(DateTime date) => FocusSession(
+      id: 'test',
+      startedAt: date,
+      endedAt: date.add(const Duration(minutes: 1)),
+      plannedFocusSeconds: 60,
+      focusSeconds: 60,
+      restSeconds: 0,
+      completed: true,
+      modeName: 'test',
+      promptEvents: const [],
+    );
+
+    final export = buildPrivacyPreservingResearchExport([
+      session(DateTime(2026, 3, 9, 0, 1)),
+      session(DateTime(2026, 3, 8, 23, 59)),
+      session(DateTime(2026, 3, 10, 8)),
+    ], participantCode: 'P-002');
+    final rows = export['sessions'] as List;
+    expect(rows.map((row) => row['dayOffset']), [0, 1, 2]);
+    expect(rows.first['outcome'], isNull);
   });
 
   test('participant code is required and bounded', () {
