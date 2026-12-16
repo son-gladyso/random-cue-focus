@@ -14,6 +14,47 @@ void main() {
     expect(settings.notificationsEnabled, isTrue);
   });
 
+  test('overlapping history updates run in request order', () async {
+    final store = SessionStore(preferences: _MemoryPreferences({}));
+    final writes = [
+      store.appendSession(_session('first')),
+      store.appendSession(_session('second')),
+      store.updateSessionOutcome(
+        'first',
+        const SessionOutcomeReport(interruptionBurden: 1),
+      ),
+      store.updateSessionOutcome(
+        'second',
+        const SessionOutcomeReport(interruptionBurden: 2),
+      ),
+      store.updateSessionOutcome(
+        'first',
+        const SessionOutcomeReport(interruptionBurden: 4),
+      ),
+    ];
+    final snapshot = store.loadSessions();
+    await Future.wait(writes);
+    for (final sessions in [await snapshot, await store.loadSessions()]) {
+      expect(sessions.map((s) => s.id), ['first', 'second']);
+      expect(sessions.map((s) => s.outcomeReport?.interruptionBurden), [4, 2]);
+    }
+    await Future.wait([
+      store.appendSession(_session('discard')),
+      store.clear(),
+      store.appendSession(_session('after')),
+    ]);
+    expect((await store.loadSessions()).single.id, 'after');
+  });
+
+  test('failed save is reported without dropping the next save', () async {
+    final store = SessionStore(preferences: _FailOncePreferences());
+    final first = store.appendSession(_session('failed'));
+    final second = store.appendSession(_session('retried'));
+    await expectLater(first, throwsStateError);
+    await second;
+    expect((await store.loadSessions()).single.id, 'retried');
+  });
+
   test('one corrupt session does not hide valid history', () async {
     final valid = _session('valid').encode();
     final preferences = _MemoryPreferences({
@@ -83,6 +124,21 @@ void main() {
     );
     expect(updated.outcomeReport!.interruptionBurden, 2);
   });
+}
+
+class _FailOncePreferences extends _MemoryPreferences {
+  _FailOncePreferences() : super({});
+
+  bool _fail = true;
+
+  @override
+  Future<void> setStringList(String key, List<String> value) async {
+    if (_fail) {
+      _fail = false;
+      throw StateError('simulated write failure');
+    }
+    await super.setStringList(key, value);
+  }
 }
 
 class _MemoryPreferences implements PreferencesBackend {

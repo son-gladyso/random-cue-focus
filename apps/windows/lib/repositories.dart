@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:focus_core/storage_queue.dart';
 import 'package:focus_core/stored_session_history.dart';
 
 import 'models.dart';
@@ -10,22 +11,25 @@ class SessionRepository {
     : _baseDirectory = baseDirectory ?? _defaultBaseDirectory();
 
   final Directory _baseDirectory;
+  final _settingsQueue = StorageQueue();
+  final _historyQueue = StorageQueue();
 
   File get _settingsFile => File('${_baseDirectory.path}\\settings.json');
   File get _sessionsFile => File('${_baseDirectory.path}\\sessions.json');
 
-  Future<FocusSettings> loadSettings() {
-    return _loadWithBackup(
+  Future<FocusSettings> loadSettings() => _settingsQueue.run(
+    () => _loadWithBackup(
       _settingsFile,
       FocusSettings.decode,
       const FocusSettings(),
-    );
-  }
+    ),
+  );
 
-  Future<void> saveSettings(FocusSettings settings) async {
-    await _ensureDirectory();
-    await _writeAtomically(_settingsFile, settings.normalized().encode());
-  }
+  Future<void> saveSettings(FocusSettings settings) =>
+      _settingsQueue.run(() async {
+        await _ensureDirectory();
+        await _writeAtomically(_settingsFile, settings.normalized().encode());
+      });
 
   Future<StoredSessionHistory> _loadHistory() {
     return _loadWithBackup(_sessionsFile, (raw) {
@@ -34,29 +38,30 @@ class SessionRepository {
     }, StoredSessionHistory.decode(const []));
   }
 
-  Future<List<FocusSession>> loadSessions() async {
+  Future<List<FocusSession>> loadSessions() => _historyQueue.run(() async {
     return (await _loadHistory()).sessions;
-  }
+  });
 
-  Future<void> appendSession(FocusSession session) async {
-    await _ensureDirectory();
-    final history = await _loadHistory();
-    final rows = history.withAppended(session, limit: 1000);
-    await _writeAtomically(_sessionsFile, jsonEncode(rows));
-  }
+  Future<void> appendSession(FocusSession session) =>
+      _historyQueue.run(() async {
+        await _ensureDirectory();
+        final history = await _loadHistory();
+        final rows = history.withAppended(session, limit: 1000);
+        await _writeAtomically(_sessionsFile, jsonEncode(rows));
+      });
 
   Future<void> updateSessionOutcome(
     String sessionId,
     SessionOutcomeReport outcome,
-  ) async {
+  ) => _historyQueue.run(() async {
     await _ensureDirectory();
     final history = await _loadHistory();
     final rows = history.withOutcome(sessionId, outcome);
     if (rows == null) return;
     await _writeAtomically(_sessionsFile, jsonEncode(rows));
-  }
+  });
 
-  Future<void> clearSessions() async {
+  Future<void> clearSessions() => _historyQueue.run(() async {
     for (final file in [
       _sessionsFile,
       _temporaryFile(_sessionsFile),
@@ -64,7 +69,7 @@ class SessionRepository {
     ]) {
       if (await file.exists()) await file.delete();
     }
-  }
+  });
 
   Future<void> _ensureDirectory() async {
     if (!await _baseDirectory.exists()) {
@@ -92,13 +97,13 @@ class SessionRepository {
   Future<void> _writeAtomically(File target, String contents) async {
     final temporary = _temporaryFile(target);
     final backup = _backupFile(target);
-    if (await temporary.exists()) await temporary.delete();
-    await temporary.writeAsString(contents, flush: true);
-
     var originalMoved = false;
     try {
-      if (await backup.exists()) await backup.delete();
-      if (await target.exists()) {
+      if (await temporary.exists()) await temporary.delete();
+      await temporary.writeAsString(contents, flush: true);
+      // A previous interruption may have left the only readable copy here.
+      // Keep it until the replacement is in place.
+      if (!await backup.exists() && await target.exists()) {
         await target.rename(backup.path);
         originalMoved = true;
       }
