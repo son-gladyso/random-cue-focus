@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:focus_core/stored_session_history.dart';
+
 import 'models.dart';
 
 class SessionRepository {
@@ -25,33 +27,22 @@ class SessionRepository {
     await _writeAtomically(_settingsFile, settings.normalized().encode());
   }
 
-  Future<List<FocusSession>> loadSessions() {
+  Future<StoredSessionHistory> _loadHistory() {
     return _loadWithBackup(_sessionsFile, (raw) {
       final values = (jsonDecode(raw) as List).whereType<String>();
-      final sessions = <FocusSession>[];
-      for (final value in values) {
-        try {
-          sessions.add(FocusSession.decode(value));
-        } catch (_) {
-          continue;
-        }
-      }
-      sessions.sort((a, b) => a.startedAt.compareTo(b.startedAt));
-      return sessions;
-    }, const <FocusSession>[]);
+      return StoredSessionHistory.decode(values);
+    }, StoredSessionHistory.decode(const []));
+  }
+
+  Future<List<FocusSession>> loadSessions() async {
+    return (await _loadHistory()).sessions;
   }
 
   Future<void> appendSession(FocusSession session) async {
     await _ensureDirectory();
-    final sessions = [...await loadSessions()];
-    sessions.add(session);
-    final trimmed = sessions.length > 1000
-        ? sessions.sublist(sessions.length - 1000)
-        : sessions;
-    await _writeAtomically(
-      _sessionsFile,
-      jsonEncode(trimmed.map((entry) => entry.encode()).toList()),
-    );
+    final history = await _loadHistory();
+    final rows = history.withAppended(session, limit: 1000);
+    await _writeAtomically(_sessionsFile, jsonEncode(rows));
   }
 
   Future<void> updateSessionOutcome(
@@ -59,14 +50,10 @@ class SessionRepository {
     SessionOutcomeReport outcome,
   ) async {
     await _ensureDirectory();
-    final sessions = [...await loadSessions()];
-    final index = sessions.indexWhere((session) => session.id == sessionId);
-    if (index < 0) return;
-    sessions[index] = sessions[index].copyWith(outcomeReport: outcome);
-    await _writeAtomically(
-      _sessionsFile,
-      jsonEncode(sessions.map((entry) => entry.encode()).toList()),
-    );
+    final history = await _loadHistory();
+    final rows = history.withOutcome(sessionId, outcome);
+    if (rows == null) return;
+    await _writeAtomically(_sessionsFile, jsonEncode(rows));
   }
 
   Future<void> clearSessions() async {

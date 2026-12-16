@@ -1,4 +1,7 @@
+import 'dart:convert';
+
 import 'package:focus_core/focus_core.dart';
+import 'package:focus_core/stored_session_history.dart';
 import 'package:test/test.dart';
 
 void main() {
@@ -56,6 +59,161 @@ void main() {
       expect(profile.sparseChecks.highBurdenRate, 1);
     },
   );
+
+  group('rewriting stored history', () {
+    final now = DateTime.utc(2026, 8, 30);
+    const studyRow = {
+      'schemaVersion': 5,
+      'id': 'old-study',
+      'startedAt': '2026-08-27T08:00:00Z',
+      'endedAt': '2026-08-27T08:20:00Z',
+      'plannedFocusSeconds': 1200,
+      'focusSeconds': 1200,
+      'completed': true,
+      'measurementContext': {
+        'studyAssignment': {
+          'assignmentId': 'assignment-0',
+          'sessionIndex': 0,
+          'condition': 'noChecks',
+          'assignedAt': '2026-08-27T08:00:00Z',
+        },
+      },
+    };
+
+    test('mixed history keeps its original validation and export versions', () {
+      final legacy = FocusSession.fromJson(const {
+        'id': 'legacy',
+        'startedAt': '2026-08-26T08:00:00Z',
+        'endedAt': '2026-08-26T08:20:00Z',
+        'plannedFocusSeconds': 1200,
+        'focusSeconds': 1200,
+        'promptEvents': [
+          {
+            'event': 'microbreak_end',
+            'elapsedSeconds': 300,
+            'occurredAt': '2026-08-26T08:05:00Z',
+          },
+        ],
+      });
+      final current = _studySession(
+        index: 1,
+        condition: StudyCondition.sparseChecks,
+        started: DateTime.utc(2026, 8, 28, 8),
+        completed: true,
+        withCheck: true,
+      );
+      // Store the two older rows out of order. Outcome updates must use the
+      // original row position even though the visible history is sorted.
+      final history = StoredSessionHistory.decode([
+        jsonEncode(studyRow),
+        legacy.encode(),
+      ]);
+      final saved = StoredSessionHistory.decode(
+        history.withAppended(current, limit: 3),
+      );
+      expect(validateMeasurementData(saved.sessions, now: now).issues, isEmpty);
+      final updated = StoredSessionHistory.decode(
+        saved.withOutcome(
+          'old-study',
+          SessionOutcomeReport(
+            interruptionBurden: 0,
+            answeredAt: DateTime.utc(2026, 8, 27, 8, 21),
+          ),
+        )!,
+      ).sessions;
+      final profile = buildLocalStudyDataProfile(updated, now: now);
+      expect(profile.qualityReport.issues.map((issue) => issue.code), isEmpty);
+      expect(profile.isStructurallyReady, isTrue);
+      expect(profile.schemaVersions, [5, currentDataSchemaVersion]);
+      expect(updated.first.promptEvents.single.type, PromptResponseType.ended);
+      expect(updated[1].outcomeReport!.interruptionBurden, 0);
+      final export = buildPrivacyPreservingResearchExport(
+        updated,
+        participantCode: 'P-001',
+        exportedAt: now,
+      );
+      final rows = export['sessions'] as List;
+      expect(rows.map((row) => row['dataSchemaVersion']), [
+        1,
+        5,
+        currentDataSchemaVersion,
+      ]);
+    });
+
+    test(
+      'retention counts only readable sessions and keeps newer rows intact',
+      () {
+        const next = currentDataSchemaVersion + 1;
+        const newer = '{"schemaVersion":$next, "id":"future","extra":true}';
+        const reshaped = '{"schemaVersion":$next,"promptEvents":{"new":[]}}';
+        const recent = '{"id":"recent","startedAt":"2026-08-28T08:00:00Z"}';
+        final history = StoredSessionHistory.decode([
+          newer,
+          recent,
+          'not-json',
+          jsonEncode(studyRow),
+          reshaped,
+        ]);
+        expect(history.sessions.map((row) => row.id), ['old-study', 'recent']);
+        expect(
+          history.withOutcome('future', const SessionOutcomeReport()),
+          isNull,
+        );
+        final current = _studySession(
+          index: 1,
+          condition: StudyCondition.sparseChecks,
+          started: DateTime.utc(2026, 8, 29),
+          completed: true,
+        );
+        final appended = history.withAppended(current, limit: 2);
+        expect(appended, [newer, recent, reshaped, current.encode()]);
+        final reloaded = StoredSessionHistory.decode(appended);
+        final export = buildPrivacyPreservingResearchExport(
+          reloaded.sessions,
+          participantCode: 'P-001',
+          exportedAt: now,
+        );
+        expect(export['sessions'], hasLength(2));
+        expect(reloaded.withAppended(current, limit: 1), [
+          newer,
+          reshaped,
+          current.encode(),
+        ]);
+      },
+    );
+
+    test('supported schema versions survive a direct round trip', () {
+      for (var version = 1; version <= currentDataSchemaVersion; version++) {
+        final row = FocusSession.fromJson({'schemaVersion': version});
+        expect(FocusSession.decode(row.encode()).dataSchemaVersion, version);
+      }
+    });
+
+    test('a newer row cannot be re-encoded as the current schema', () {
+      final newer = FocusSession.fromJson({
+        ...studyRow,
+        'schemaVersion': currentDataSchemaVersion + 1,
+        'extra': true,
+      });
+      expect(newer.encode, throwsFormatException);
+    });
+
+    test('current and invalid versions cannot bypass snapshot checks', () {
+      for (final version in [-1, 0, currentDataSchemaVersion]) {
+        final row = FocusSession.fromJson({
+          ...studyRow,
+          'schemaVersion': version,
+        });
+        final reloaded = FocusSession.decode(row.encode());
+        final report = validateMeasurementData([reloaded], now: now);
+        expect(
+          report.issues.map((issue) => issue.code),
+          contains('missing_prompt_settings_snapshot'),
+          reason: 'Input schema $version',
+        );
+      }
+    });
+  });
 
   test('keeps unavailable denominators null instead of manufacturing zero', () {
     final profile = buildLocalStudyDataProfile(const []);

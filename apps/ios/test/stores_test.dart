@@ -26,6 +26,39 @@ void main() {
     expect(sessions.map((session) => session.id), ['valid', 'valid']);
   });
 
+  test(
+    'preserves newer rows on append and outcome update until clear',
+    () async {
+      const key = 'focus.sessions.v1';
+      const version = currentDataSchemaVersion + 1;
+      const newer = '{"schemaVersion":$version, "id":"future","extra":true}';
+      const changed = '{"schemaVersion":$version,"promptEvents":{"new":[]}}';
+      final original = _session('old').encode();
+      final preferences = _MemoryPreferences({
+        key: <String>[newer, original, changed],
+      });
+      final store = SessionStore(preferences: preferences);
+
+      expect((await store.loadSessions()).single.id, 'old');
+      await store.appendSession(_session('current'));
+      await store.updateSessionOutcome(
+        'current',
+        const SessionOutcomeReport(interruptionBurden: 0),
+      );
+      final rows = (await preferences.getStringList(key))!;
+      expect(rows, hasLength(4));
+      expect(rows.take(3), [newer, original, changed]);
+      expect(
+        FocusSession.decode(rows.last).outcomeReport!.interruptionBurden,
+        0,
+      );
+
+      await store.clear();
+      expect(await preferences.getStringList(key), isNull);
+      expect(await store.loadSessions(), isEmpty);
+    },
+  );
+
   test('session outcome update preserves the rest of the session', () async {
     final original = _session('one');
     final preferences = _MemoryPreferences({

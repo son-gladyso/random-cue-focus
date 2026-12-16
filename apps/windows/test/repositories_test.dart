@@ -72,6 +72,33 @@ void main() {
     expect(loaded.map((session) => session.id), ['valid']);
   });
 
+  test('preserves newer rows when recovering and rewriting history', () async {
+    final target = File('${directory.path}\\sessions.json');
+    final backup = File('${target.path}.backup');
+    const version = currentDataSchemaVersion + 1;
+    const newer = '{"schemaVersion":$version, "id":"future","extra":true}';
+    const changed = '{"schemaVersion":$version,"promptEvents":{"new":[]}}';
+    final original = _session('old').encode();
+    await target.writeAsString('not-json');
+    await backup.writeAsString(jsonEncode([newer, original, changed]));
+
+    expect((await repository.loadSessions()).single.id, 'old');
+    await repository.appendSession(_session('current'));
+    await repository.updateSessionOutcome(
+      'current',
+      const SessionOutcomeReport(interruptionBurden: 0),
+    );
+    final rows = jsonDecode(await target.readAsString()) as List;
+    expect(rows, hasLength(4));
+    expect(rows.take(3), [newer, original, changed]);
+    expect(FocusSession.decode(rows.last).outcomeReport!.interruptionBurden, 0);
+    expect(await backup.exists(), isFalse);
+
+    await repository.clearSessions();
+    expect(await target.exists(), isFalse);
+    expect(await repository.loadSessions(), isEmpty);
+  });
+
   test(
     'session append uses the non-ASCII directory and leaves no artifacts',
     () async {

@@ -557,8 +557,15 @@ class FocusSession {
   }
 
   Map<String, Object?> toJson() {
+    // Updating an outcome cannot supply IDs or settings that older sessions
+    // never recorded. A newer schema can only be retained as its original row.
+    if (dataSchemaVersion > currentDataSchemaVersion) {
+      throw const FormatException('Cannot rewrite a newer session schema.');
+    }
     return {
-      'schemaVersion': currentDataSchemaVersion,
+      'schemaVersion': dataSchemaVersion > 0
+          ? dataSchemaVersion
+          : currentDataSchemaVersion,
       'id': id,
       'startedAt': startedAt.toIso8601String(),
       'endedAt': endedAt.toIso8601String(),
