@@ -125,6 +125,67 @@ void main() {
       );
     });
 
+    test('ignores ambiguous histories instead of reopening a check', () {
+      final shown = at(300, PromptResponseType.shown);
+      final missed = at(300, PromptResponseType.missed);
+      final ended = at(320, PromptResponseType.ended);
+      for (final events in [
+        [ended, shown],
+        [shown, shown, ended],
+        [shown, ended, ended],
+        [shown, ended, shown],
+        [missed, missed],
+        [missed, ended],
+        [shown, missed],
+        [shown, at(290, PromptResponseType.ended)],
+      ]) {
+        expect(
+          lateNotificationAnswerEvent(
+            events: events,
+            answer: onTask,
+            elapsedSeconds: 400,
+            at: start.add(const Duration(seconds: 400)),
+          ),
+          isNull,
+          reason: events.map((event) => event.type.name).join(' → '),
+        );
+      }
+    });
+
+    test('does not record an answer before the wall time of closure', () {
+      final events = [
+        at(300, PromptResponseType.shown),
+        at(320, PromptResponseType.ended),
+      ];
+      expect(
+        lateNotificationAnswerEvent(
+          events: events,
+          answer: onTask,
+          elapsedSeconds: 400,
+          at: start.add(const Duration(seconds: 319)),
+        ),
+        isNull,
+      );
+    });
+
+    test('accepts an immediate answer once and ignores other checks', () {
+      final events = [
+        at(200, PromptResponseType.offTask, id: 's:1'),
+        at(300, PromptResponseType.missed),
+      ];
+      PromptEvent? answer() => lateNotificationAnswerEvent(
+        events: events,
+        answer: onTask,
+        elapsedSeconds: 300,
+        at: start.add(const Duration(seconds: 300)),
+      );
+
+      final first = answer();
+      expect(first!.responseLatencySeconds, 0);
+      events.add(first);
+      expect(answer(), isNull);
+    });
+
     test('answers a missed check, timing from when it came due', () {
       final event = lateNotificationAnswerEvent(
         events: [at(300, PromptResponseType.missed, planned: 300)],
@@ -303,6 +364,33 @@ void main() {
         report.issues.map((issue) => issue.code),
         containsAll([
           'invalid_notification_event',
+          'invalid_missed_prompt_record',
+        ]),
+      );
+    });
+
+    test('duplicate displays with an answer do not abort validation', () {
+      final shown = at(300, PromptResponseType.shown, planned: 300);
+      final report = validateMeasurementData([
+        _session(start, [
+          shown,
+          shown,
+          at(310, PromptResponseType.onTask, latency: 10),
+        ]),
+        _session(start, [
+          at(400, PromptResponseType.missed, planned: 400),
+          at(410, PromptResponseType.skipped),
+        ], id: 'next'),
+      ], now: start.add(const Duration(days: 1)));
+
+      expect(report.sessionCount, 2);
+      expect(report.eventCount, 5);
+      expect(report.isAnalysisReady, isFalse);
+      expect(
+        report.issues.map((issue) => issue.code),
+        containsAll([
+          'duplicate_prompt_exposure_offset',
+          'invalid_prompt_exposure_count',
           'invalid_missed_prompt_record',
         ]),
       );

@@ -104,16 +104,28 @@ PromptEvent? lateNotificationAnswerEvent({
   var closed = false;
   for (final event in events) {
     if (event.promptId != answer.promptId) continue;
-    if (event.elapsedSeconds > elapsedSeconds || event.elapsedSeconds < 0) {
+    // The only answerable histories are one missed check or one shown
+    // check followed by its timeout. No further transition may follow closure.
+    if (closed ||
+        event.channel != PromptChannel.inApp ||
+        event.elapsedSeconds > elapsedSeconds ||
+        event.elapsedSeconds < 0 ||
+        event.occurredAt.isAfter(at)) {
       return null;
     }
     switch (event.type) {
       case PromptResponseType.shown:
       case PromptResponseType.missed:
-        anchor ??= event;
+        if (anchor != null) return null;
+        anchor = event;
         if (event.type == PromptResponseType.missed) closed = true;
         break;
       case PromptResponseType.ended:
+        if (anchor == null ||
+            event.elapsedSeconds < anchor.elapsedSeconds ||
+            event.occurredAt.isBefore(anchor.occurredAt)) {
+          return null;
+        }
         closed = true;
         break;
       case PromptResponseType.onTask:

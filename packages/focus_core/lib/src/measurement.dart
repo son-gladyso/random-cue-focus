@@ -422,7 +422,8 @@ MeasurementQualityReport validateMeasurementData(
           ),
         );
       }
-      if (shown.isNotEmpty && responses.isNotEmpty) {
+      // A repeated exposure was flagged above. It has no unique latency anchor.
+      if (shown.length == 1 && responses.isNotEmpty) {
         final response = responses.first;
         if (response.occurredAt.isBefore(shown.single.occurredAt) ||
             (response.responseLatencySeconds != null &&
