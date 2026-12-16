@@ -1,3 +1,5 @@
+import 'package:focus_core/storage_queue.dart';
+import 'package:focus_core/stored_session_history.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'models.dart';
@@ -69,47 +71,34 @@ class SessionStore {
 
   final PreferencesBackend _preferences;
 
-  Future<List<FocusSession>> loadSessions() async {
+  final _historyQueue = StorageQueue();
+
+  Future<StoredSessionHistory> _loadHistory() async {
     final raw = await _preferences.getStringList(_sessionsKey) ?? const [];
-    final sessions = <FocusSession>[];
-    for (final value in raw) {
-      try {
-        sessions.add(FocusSession.decode(value));
-      } catch (_) {
-        continue;
-      }
-    }
-    sessions.sort((a, b) => a.startedAt.compareTo(b.startedAt));
-    return sessions;
+    return StoredSessionHistory.decode(raw);
   }
 
-  Future<void> appendSession(FocusSession session) async {
-    final sessions = await loadSessions();
-    sessions.add(session);
-    final trimmed = sessions.length > 500
-        ? sessions.sublist(sessions.length - 500)
-        : sessions;
-    await _preferences.setStringList(
-      _sessionsKey,
-      trimmed.map((entry) => entry.encode()).toList(),
-    );
-  }
+  Future<List<FocusSession>> loadSessions() => _historyQueue.run(() async {
+    return (await _loadHistory()).sessions;
+  });
+
+  Future<void> appendSession(FocusSession session) =>
+      _historyQueue.run(() async {
+        final history = await _loadHistory();
+        final rows = history.withAppended(session, limit: 500);
+        await _preferences.setStringList(_sessionsKey, rows);
+      });
 
   Future<void> updateSessionOutcome(
     String sessionId,
     SessionOutcomeReport outcome,
-  ) async {
-    final sessions = await loadSessions();
-    final index = sessions.indexWhere((session) => session.id == sessionId);
-    if (index < 0) return;
-    sessions[index] = sessions[index].copyWith(outcomeReport: outcome);
-    await _preferences.setStringList(
-      _sessionsKey,
-      sessions.map((entry) => entry.encode()).toList(),
-    );
-  }
+  ) => _historyQueue.run(() async {
+    final history = await _loadHistory();
+    final rows = history.withOutcome(sessionId, outcome);
+    if (rows == null) return;
+    await _preferences.setStringList(_sessionsKey, rows);
+  });
 
-  Future<void> clear() {
-    return _preferences.remove(_sessionsKey);
-  }
+  Future<void> clear() =>
+      _historyQueue.run(() => _preferences.remove(_sessionsKey));
 }

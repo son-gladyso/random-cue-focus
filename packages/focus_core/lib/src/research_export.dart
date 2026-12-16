@@ -17,11 +17,7 @@ Map<String, Object?> buildPrivacyPreservingResearchExport(
     ..sort((a, b) => a.startedAt.compareTo(b.startedAt));
   final firstDay = ordered.isEmpty
       ? null
-      : DateTime(
-          ordered.first.startedAt.year,
-          ordered.first.startedAt.month,
-          ordered.first.startedAt.day,
-        );
+      : _calendarDay(ordered.first.startedAt);
 
   return {
     'exportSchemaVersion': 2,
@@ -53,6 +49,20 @@ String encodePrivacyPreservingResearchExport(
   );
 }
 
+// Compare civil dates without measuring 23/25-hour days in the host timezone.
+DateTime _calendarDay(DateTime date) =>
+    DateTime.utc(date.year, date.month, date.day);
+
+Map<String, Object?>? _exportOutcome(SessionOutcomeReport? report) {
+  final value = report?.normalized();
+  if (value == null) return null;
+  // The local persistence format also contains the absolute response time.
+  return {
+    'meaningfulProgress': value.meaningfulProgress?.name,
+    'interruptionBurden': value.interruptionBurden,
+  };
+}
+
 Map<String, Object?> _exportSession(
   FocusSession session,
   int index,
@@ -68,11 +78,7 @@ Map<String, Object?> _exportSession(
     );
   }
 
-  final localDay = DateTime(
-    session.startedAt.year,
-    session.startedAt.month,
-    session.startedAt.day,
-  );
+  final localDay = _calendarDay(session.startedAt);
   return {
     'sessionIndex': index,
     'dayOffset': firstDay == null ? 0 : localDay.difference(firstDay).inDays,
@@ -87,7 +93,7 @@ Map<String, Object?> _exportSession(
     'recoveryPlanPresent': session.ifThenPlan.trim().isNotEmpty,
     'learningPromptPresent': session.recallPrompt.trim().isNotEmpty,
     'measurementContext': _exportMeasurementContext(session),
-    'outcome': session.outcomeReport?.toJson(),
+    'outcome': _exportOutcome(session.outcomeReport),
     'promptEvents': [
       for (final event in session.promptEvents)
         {

@@ -62,6 +62,68 @@ void main() {
     expect(loaded.sessionGoal, '来自备份');
   });
 
+  test('overlapping history updates run in request order', () async {
+    final store = repository;
+    final writes = [
+      store.appendSession(_session('first')),
+      store.appendSession(_session('second')),
+      store.updateSessionOutcome(
+        'first',
+        const SessionOutcomeReport(interruptionBurden: 1),
+      ),
+      store.updateSessionOutcome(
+        'second',
+        const SessionOutcomeReport(interruptionBurden: 2),
+      ),
+      store.updateSessionOutcome(
+        'first',
+        const SessionOutcomeReport(interruptionBurden: 4),
+      ),
+    ];
+    final snapshot = store.loadSessions();
+    await Future.wait(writes);
+    for (final sessions in [await snapshot, await store.loadSessions()]) {
+      expect(sessions.map((s) => s.id), ['first', 'second']);
+      expect(sessions.map((s) => s.outcomeReport?.interruptionBurden), [4, 2]);
+    }
+    await Future.wait([
+      store.appendSession(_session('discard')),
+      store.clearSessions(),
+      store.appendSession(_session('after')),
+    ]);
+    expect((await store.loadSessions()).single.id, 'after');
+  });
+
+  test('failed publish preserves the only backup and permits retry', () async {
+    final target = File('${directory.path}\\sessions.json');
+    final backup = File('${target.path}.backup');
+    final contents = jsonEncode([_session('rescued').encode()]);
+    await backup.writeAsString(contents);
+    // A directory in place of the primary forces the final rename to fail.
+    final blocker = await Directory(target.path).create();
+    await expectLater(
+      repository.appendSession(_session('failed')),
+      throwsA(isA<FileSystemException>()),
+    );
+    expect(await backup.readAsString(), contents);
+    expect(await File('${target.path}.tmp').exists(), isFalse);
+    await blocker.delete();
+    await repository.appendSession(_session('retried'));
+    final sessions = await repository.loadSessions();
+    expect(sessions.map((s) => s.id), ['rescued', 'retried']);
+    expect(await backup.exists(), isFalse);
+  });
+
+  test('overlapping settings writes keep the latest request', () async {
+    final saves = [
+      repository.saveSettings(const FocusSettings(sessionGoal: 'first')),
+      repository.saveSettings(const FocusSettings(sessionGoal: 'second')),
+    ];
+    final snapshot = repository.loadSettings();
+    await Future.wait(saves);
+    expect((await snapshot).sessionGoal, 'second');
+  });
+
   test('one corrupt session record does not hide valid history', () async {
     final valid = _session('valid');
     await File(
@@ -70,6 +132,33 @@ void main() {
 
     final loaded = await repository.loadSessions();
     expect(loaded.map((session) => session.id), ['valid']);
+  });
+
+  test('preserves newer rows when recovering and rewriting history', () async {
+    final target = File('${directory.path}\\sessions.json');
+    final backup = File('${target.path}.backup');
+    const version = currentDataSchemaVersion + 1;
+    const newer = '{"schemaVersion":$version, "id":"future","extra":true}';
+    const changed = '{"schemaVersion":$version,"promptEvents":{"new":[]}}';
+    final original = _session('old').encode();
+    await target.writeAsString('not-json');
+    await backup.writeAsString(jsonEncode([newer, original, changed]));
+
+    expect((await repository.loadSessions()).single.id, 'old');
+    await repository.appendSession(_session('current'));
+    await repository.updateSessionOutcome(
+      'current',
+      const SessionOutcomeReport(interruptionBurden: 0),
+    );
+    final rows = jsonDecode(await target.readAsString()) as List;
+    expect(rows, hasLength(4));
+    expect(rows.take(3), [newer, original, changed]);
+    expect(FocusSession.decode(rows.last).outcomeReport!.interruptionBurden, 0);
+    expect(await backup.exists(), isFalse);
+
+    await repository.clearSessions();
+    expect(await target.exists(), isFalse);
+    expect(await repository.loadSessions(), isEmpty);
   });
 
   test(
